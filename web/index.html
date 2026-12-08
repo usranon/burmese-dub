@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Burmese Dub</title>
+<link rel="icon" href="favicon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#ffffff">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <img src="logo.png" alt="" class="logo">
+  <div class="title">Burmese Dub<small>video dubbing</small></div>
+  <button id="btnSettings" class="icon" aria-label="Settings">&#9881;</button>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<main id="main">
+  <section class="card">
+    <h2>1 &middot; Video</h2>
+    <button id="btnPick" class="big">Choose a video</button>
+    <div id="videoInfo" class="muted"></div>
+  </section>
+
+  <section class="card">
+    <h2>2 &middot; Dub</h2>
+    <label class="lbl">Language</label>
+    <div class="seg" id="segLang">
+      <button data-v="en" class="on">English</button><button data-v="my">Burmese</button>
+    </div>
+    <label class="lbl">Voice</label>
+    <div class="seg" id="segVoice"><button data-v="0" class="on">Male</button><button data-v="1">Female</button></div>
+    <label class="row"><input type="checkbox" id="chkMirror" checked><span><b>Mirror</b> - random 1.5&ndash;2 min clips, clips 1, 3, 5... flipped</span></label>
+    <label class="row"><input type="checkbox" id="chkReuse" checked><span>Use the video's own SRT if it already exists</span></label>
+  </section>
+
+  <section class="card">
+    <h2>3 &middot; Blur &amp; caption</h2>
+    <div class="muted">Pick a moment where the old captions are visible, then drag the boxes.</div>
+    <div id="stage" class="stage">
+      <img id="frame" alt="video frame" draggable="false">
+      <div id="blurBox" class="box blur"><span class="handle"></span></div>
+      <div id="capBox" class="box cap"><span id="capText">Sample caption</span><span class="handle"></span></div>
+      <div id="noFrame" class="noframe">Choose a video to see a picture here</div>
+    </div>
+    <input type="range" id="rngTime" min="0" max="100" value="0" step="0.1" disabled>
+    <div class="muted" id="timeLbl">0:00</div>
+
+    <div class="seg" id="segEdit"><button data-v="blur" class="on">Edit blur box</button><button data-v="caption">Edit caption box</button></div>
+
+    <label class="row"><input type="checkbox" id="chkBlur" checked><span><b>Blur box</b> over the original captions</span></label>
+    <div class="slider"><span>Blur power</span><input type="range" id="rngPower" min="0" max="100" step="1"><b id="valPower"></b></div>
+    <div class="slider"><span>Rounded corners</span><input type="range" id="rngRadius" min="0" max="50" step="1"><b id="valRadius"></b></div>
+
+    <label class="row"><input type="checkbox" id="chkCap" checked><span><b>Dubbed caption</b> on the video</span></label>
+    <div class="slider"><span>Caption size</span><input type="range" id="rngSize" min="15" max="200" step="1"><b id="valSize"></b></div>
+
+    <div class="btns">
+      <button id="btnPreview" disabled>Preview result</button>
+      <button id="btnReset" class="ghost">Reset</button>
+    </div>
+  </section>
+
+  <button id="btnStart" class="big primary" disabled>Start dubbing</button>
+  <p class="muted center">Needs internet for the translator and the voices.</p>
+</main>
+
+<section id="progress" class="card hidden">
+  <h2 id="pTitle">Working ...</h2>
+  <div class="bar"><div id="pBar"></div></div>
+  <div class="muted" id="pText"></div>
+  <pre id="pLog"></pre>
+  <button id="btnCancel" class="ghost">Cancel</button>
+  <div id="pResult" class="result hidden"></div>
+  <button id="btnAgain" class="big hidden">Dub another video</button>
+</section>
+
+<div id="sheet" class="sheet hidden">
+  <div class="sheetBody">
+    <div class="sheetHead"><b id="sheetTitle">Choose a video</b><button id="sheetClose" class="icon">&times;</button></div>
+    <div class="seg" id="segPick"><button data-v="recent" class="on">10 most recent</button><button data-v="browse">Browse folders</button></div>
+    <div id="sheetList"></div>
+  </div>
+</div>
+
+<div id="settings" class="sheet hidden">
+  <div class="sheetBody">
+    <div class="sheetHead"><b>Settings</b><button id="setClose" class="icon">&times;</button></div>
+    <label class="lbl">Translator</label>
+    <div class="seg" id="segProv">
+      <button data-v="gemini" class="on">Gemini (recommended)</button><button data-v="gcloud">Google Cloud Translation</button>
+    </div>
+    <p class="muted" id="provHelp"></p>
+    <label class="lbl">API key <span id="keyState" class="muted"></span></label>
+    <input type="password" id="inpKey" placeholder="Paste your key here" autocomplete="off">
+    <label class="lbl">Gemini model <span class="muted">(leave on auto)</span></label>
+    <input type="text" id="inpModel" placeholder="auto">
+    <div class="btns"><button id="btnSaveSet" class="primary">Save</button></div>
+    <p class="muted">Your key is stored only on this phone. The subtitle text is sent to Google for translation.</p>
+  </div>
+</div>
+
+<div id="pv" class="sheet hidden"><div class="sheetBody"><div class="sheetHead"><b>Preview</b><button id="pvClose" class="icon">&times;</button></div>
+  <img id="pvImg" alt="preview" style="width:100%;border-radius:12px"></div></div>
+
+<script src="app.js"></script>
+</body>
+</html>
