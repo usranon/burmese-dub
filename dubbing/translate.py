@@ -1,32 +1,46 @@
-"""Automatic subtitle translation.
+"""Automatic subtitle translation. Every provider here is free and needs NO billing or card.
 
-gemini : Gemini API (Google AI Studio key). An LLM, so it follows the style rules (native Burmese / English,
-         nothing skipped, every number written as words). Default.
-gcloud : Google Cloud Translation API v2 (key). Plain machine translation - it cannot follow style rules, so
-         numbers are converted to words afterwards by us. Free tier: first 500,000 characters per month.
+gemini    Gemini API (free key from Google AI Studio). An AI model: follows the style rules (native Burmese /
+          English, nothing skipped, every number written as words). Best quality. Default.
+openai    Any OpenAI-compatible chat API. Free, no-card services: Groq, OpenRouter (":free" models), Cerebras.
+mymemory  No key and no account at all. Plain machine translation, lowest quality, small daily limit.
 
-Both need internet. SRT text is sent to Google. Keys are kept in ~/.ai_dubbing/config.json (never in the repo).
+All of them need internet. The subtitle text is sent to the provider you choose.
 """
 import hashlib
 import html
 import json
 import os
 import re
+import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 from .config import APP_DIR, ensure_dirs
-from .media import ToolError
+from .media import Cancelled, ToolError
 from .numwords import digits_to_words, has_digits
 from .srt_tools import Cue, load_srt, write_srt
 
 GEMINI_BASE = os.environ.get("BD_GEMINI_BASE", "https://generativelanguage.googleapis.com/v1beta")
-GCLOUD_URL = os.environ.get("BD_GCLOUD_URL", "https://translation.googleapis.com/language/translate/v2")
-STYLE_VERSION = "s2"
+MYMEMORY_URL = os.environ.get("BD_MYMEMORY_URL", "https://api.mymemory.translated.net/get")
+STYLE_VERSION = "s3"
 CACHE_FILE = os.path.join(APP_DIR, "translate_cache.json")
 LANG_NAMES = {"my": "Burmese (Myanmar language, Unicode Burmese script)", "en": "English"}
+CANCEL = lambda: False          # the GUI job sets this; polled while waiting for the network
+
+PRESETS = {
+    "groq": {"label": "Groq", "base": "https://api.groq.com/openai/v1", "get": "console.groq.com/keys",
+             "prefer": ["gpt-oss-120b", "llama-3.3-70b", "qwen", "llama-4", "llama"], "free_only": False},
+    "openrouter": {"label": "OpenRouter (free models)", "base": "https://openrouter.ai/api/v1", "get": "openrouter.ai/keys",
+                   "prefer": ["gemma-3-27b", "llama-3.3-70b", "qwen", "gpt-oss", "gemma", "llama"], "free_only": True},
+    "cerebras": {"label": "Cerebras", "base": "https://api.cerebras.ai/v1", "get": "cloud.cerebras.ai",
+                 "prefer": ["gpt-oss", "llama", "qwen"], "free_only": False},
+    "custom": {"label": "Other (OpenAI-compatible)", "base": "", "get": "", "prefer": [], "free_only": False},
+}
+PROVIDER_LABELS = {"gemini": "Gemini API", "openai": "OpenAI-compatible", "mymemory": "MyMemory"}
 
 _COMMON = """You are a professional subtitle translator for video dubbing.
 You receive JSON: {"target_language": "...", "context": [...], "lines": [{"id": 1, "text": "..."}]}.
@@ -64,14 +78,71 @@ def system_prompt(lang):
     return _COMMON + (_BURMESE if lang == "my" else _ENGLISH)
 
 
-# --------------------------------------------------------------------------- http
+# --------------------------------------------------------------------------- errors
+class DailyLimit(ToolError):
+    """The provider's daily free limit is used up."""
+
+
 class ApiError(Exception):
-    def __init__(self, status, message, retry=None):
-        Exception.__init__(self, "HTTP %s: %s" % (status, message))
-        self.status, self.message, self.retry = status, message, retry
+    """kind: offline | timeout | key | region | rate_day | rate_minute | rate | busy | model | other"""
+
+    def __init__(self, kind, status, message, retry=None):
+        Exception.__init__(self, message)
+        self.kind, self.status, self.message, self.retry = kind, status, message, retry
 
 
-def _http(url, payload=None, headers=None, timeout=180):
+def _classify(status, text):
+    low = text.lower()
+    if "api key not valid" in low or "api_key_invalid" in low or "invalid api key" in low or "incorrect api key" in low \
+            or "invalid_api_key" in low or status == 401:
+        return "key"
+    if "location is not supported" in low or "not available in your" in low:
+        return "region"
+    if status == 429 or "resource_exhausted" in low or "rate limit" in low:
+        if "perday" in low or "per day" in low or "daily" in low or "per_day" in low:
+            return "rate_day"
+        if "perminute" in low or "per minute" in low or "per_minute" in low:
+            return "rate_minute"
+        return "rate"
+    if status == 403 and ("permission" in low or "forbidden" in low):
+        return "key"
+    if status == 404 or "is not found" in low or "not supported for generatecontent" in low:
+        return "model"
+    if status >= 500:
+        return "busy"
+    return "other"
+
+
+def explain(e, name):
+    k, m = e.kind, (e.message or "")[:200]
+    if k == "offline":
+        return ("Cannot reach %s (%s).\nCheck that the phone has internet. If you use a VPN, turn it off or add "
+                "Termux to it (per-app VPN), then try again." % (name, m))
+    if k == "timeout":
+        return ("%s did not answer in time (%s).\nThe connection is slow or blocked (VPN?). Try again, or switch "
+                "between Wi-Fi and mobile data." % (name, m))
+    if k == "key":
+        return "%s rejected the API key (%s).\nOpen Settings and paste the key again." % (name, m)
+    if k == "region":
+        return "%s is not available in your country (%s).\nA VPN that also covers Termux may help." % (name, m)
+    if k == "rate_day":
+        return ("The daily free limit of %s is used up.\nIt resets at midnight Pacific time. Finished lines are saved - "
+                "run it again later, or choose another translator in Settings." % name)
+    if k == "rate_minute":
+        return "The per-minute limit of %s was hit. Wait a minute and try again." % name
+    if k == "rate":
+        return ("%s says the free limit is reached (it does not say whether per minute or per day).\n"
+                "Wait a few minutes; if it keeps happening the daily limit is used up. Finished lines are saved." % name)
+    if k == "busy":
+        return "%s is overloaded right now (%s). Try again in a few minutes." % (name, m)
+    if k == "model":
+        return ("%s: that model is not available for this key (%s).\nLeave the model on 'auto' or pick another one."
+                % (name, m))
+    return "%s error: %s" % (name, m)
+
+
+# --------------------------------------------------------------------------- http
+def _http_blocking(url, payload, headers, timeout):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     h = {"Content-Type": "application/json; charset=utf-8"}
     h.update(headers or {})
@@ -84,16 +155,55 @@ def _http(url, payload=None, headers=None, timeout=180):
         msg, retry = body[:300], None
         try:
             err = json.loads(body).get("error", {})
-            msg = err.get("message", msg)
-            for d in err.get("details", []):
-                m = re.match(r"^([\d.]+)s$", str(d.get("retryDelay", "")))
-                if m:
-                    retry = float(m.group(1))
+            if isinstance(err, dict):
+                msg = err.get("message", msg)
+                for d in err.get("details", []) or []:
+                    m = re.match(r"^([\d.]+)s$", str(d.get("retryDelay", "")))
+                    if m:
+                        retry = float(m.group(1))
+            elif isinstance(err, str):
+                msg = err
         except ValueError:
             pass
-        raise ApiError(e.code, msg, retry)
-    except (urllib.error.URLError, OSError) as e:
-        raise ApiError(0, "no connection (%s)" % getattr(e, "reason", e))
+        raise ApiError(_classify(e.code, body + " " + msg), e.code, msg, retry)
+    except (socket.timeout, TimeoutError):
+        raise ApiError("timeout", 0, "no answer within %d s" % timeout)
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, (socket.timeout, TimeoutError)) or "timed out" in str(e.reason):
+            raise ApiError("timeout", 0, "no answer within %d s" % timeout)
+        raise ApiError("offline", 0, str(e.reason))
+    except OSError as e:
+        raise ApiError("offline", 0, str(e))
+    except ValueError:
+        raise ApiError("other", 0, "the server sent something unreadable")
+
+
+def _http(url, payload=None, headers=None, timeout=75):
+    """HTTP in a helper thread so Cancel is noticed within a fraction of a second."""
+    box = {}
+
+    def work():
+        try:
+            box["ok"] = _http_blocking(url, payload, headers, timeout)
+        except BaseException as e:      # noqa: BLE001 - re-raised below in the caller's thread
+            box["err"] = e
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    while t.is_alive():
+        t.join(0.25)
+        if CANCEL():
+            raise Cancelled()
+    if "err" in box:
+        raise box["err"]
+    return box["ok"]
+
+
+def _sleep(sec):
+    end = time.time() + sec
+    while time.time() < end:
+        if CANCEL():
+            raise Cancelled()
+        time.sleep(min(0.25, max(0.0, end - time.time())))
 
 
 # --------------------------------------------------------------------------- cache
@@ -118,6 +228,77 @@ class Cache:
         os.replace(tmp, CACHE_FILE)
 
 
+# --------------------------------------------------------------------------- shared LLM logic
+def _parse_answer(text, items):
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    if not text.startswith("["):                      # chatty models: take the first JSON array
+        a, b = text.find("["), text.rfind("]")
+        if a != -1 and b > a:
+            text = text[a:b + 1]
+    data = json.loads(text)
+    if isinstance(data, dict):
+        data = data.get("lines") or data.get("translations") or list(data.values())[0]
+    out = {int(it["id"]): str(it["text"]).strip() for it in data}
+    want = {i for i, _ in items}
+    if set(out) != want:
+        raise ValueError("answer does not match the request (%d of %d lines)" % (len(set(out) & want), len(want)))
+    return out
+
+
+class LLM:
+    llm = True
+    name = "AI"
+
+    def __init__(self, lang, log=print):
+        self.lang, self.log = lang, log
+        self.sys = system_prompt(lang)
+
+    def complete(self, system, user, temperature):          # -> text
+        raise NotImplementedError
+
+    def model_name(self):
+        return ""
+
+    def _retrying(self, fn):
+        offline = busy = 0
+        while True:
+            try:
+                return fn()
+            except ApiError as e:
+                k = e.kind
+                if k in ("offline", "timeout"):
+                    offline += 1
+                    if offline >= 3:
+                        raise ToolError(explain(e, self.name))
+                    wait = 3 * offline
+                    self.log("%s - trying again in %d s (%d/3) ..." % (
+                        "No answer from %s" % self.name if k == "timeout" else "Cannot reach %s (%s)" % (self.name, e.message),
+                        wait, offline))
+                    _sleep(wait)
+                elif k in ("rate_minute", "rate", "busy"):
+                    busy += 1
+                    if busy > 6:
+                        raise (DailyLimit if k == "rate" else ToolError)(explain(e, self.name))
+                    wait = e.retry if e.retry else min(60, 4 * 2 ** busy)
+                    self.log("%s is %s - waiting %d s ..." % (
+                        self.name, "busy" if k == "busy" else "at its rate limit", wait))
+                    _sleep(min(wait + 1, 90))
+                elif k == "rate_day":
+                    raise DailyLimit(explain(e, self.name))
+                else:
+                    raise ToolError(explain(e, self.name))
+
+    def translate(self, items, context, temperature=0.3, extra=""):
+        """items: [(id, text)] -> {id: translation}. ValueError = unusable answer (the caller splits the batch)."""
+        payload = {"target_language": LANG_NAMES[self.lang], "context": context,
+                   "lines": [{"id": i, "text": t} for i, t in items]}
+        if extra:
+            payload["note"] = extra
+        user = json.dumps(payload, ensure_ascii=False)
+        text = self._retrying(lambda: self.complete(self.sys, user, temperature))
+        return _parse_answer(text, items)
+
+
 # --------------------------------------------------------------------------- gemini
 _BAD = ("image", "live", "tts", "audio", "vision", "thinking", "exp", "learnlm", "robotics", "computer",
         "embedding", "aqa", "gemma", "customtools")
@@ -136,11 +317,10 @@ def rank_models(names):
 
 
 def list_models(key):
-    names = []
-    token = ""
+    names, token = [], ""
     for _ in range(5):
         url = "%s/models?pageSize=200%s" % (GEMINI_BASE, ("&pageToken=" + token) if token else "")
-        d = _http(url, headers={"x-goog-api-key": key})
+        d = _http(url, headers={"x-goog-api-key": key}, timeout=25)
         for m in d.get("models", []):
             if "generateContent" in m.get("supportedGenerationMethods", []):
                 names.append(m["name"])
@@ -150,110 +330,233 @@ def list_models(key):
     return names
 
 
-class Gemini:
+def thinking_variants(model):
+    """Gemini models 'think' before answering, which can take minutes for a batch of subtitles. Translation does
+    not need it, so ask for the least thinking. Unsupported settings are skipped automatically (None = default)."""
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", model)
+    v = float(m.group(1)) if m else 0
+    if v >= 3:
+        return [{"thinkingLevel": "low"}, None]
+    if v >= 2.5:
+        return [{"thinkingBudget": 0}, None]
+    return [None]
+
+
+class Gemini(LLM):
+    name = "Gemini"
+
     def __init__(self, key, model="auto", lang="my", log=print):
-        self.key, self.lang, self.log = key, lang, log
+        LLM.__init__(self, lang, log)
+        self.key = key
         self.models = [model] if model and model != "auto" else []
-        self.sys = system_prompt(lang)
+        self.tv_ok = {}
+
+    def model_name(self):
+        return self.models[0] if self.models else "gemini"
 
     def _pick(self):
         if not self.models:
-            try:
-                self.models = rank_models(list_models(self.key))[:4]
-            except ApiError as e:
-                if e.status in (400, 401, 403):
-                    raise ToolError("The Gemini API key was rejected (%s). Check the key in Settings." % e.message)
-                raise ToolError("Could not reach the Gemini API: %s" % e)
-            if not self.models:
-                self.models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+            self.models = rank_models(list_models(self.key))[:4] or ["gemini-2.5-flash", "gemini-2.0-flash"]
         return self.models[0]
 
-    def _generate(self, user_json, temperature):
-        body = {
-            "systemInstruction": {"parts": [{"text": self.sys}]},
-            "contents": [{"role": "user", "parts": [{"text": user_json}]}],
-            "generationConfig": {"temperature": temperature, "responseMimeType": "application/json",
-                                 "maxOutputTokens": 8192},
-            "safetySettings": [{"category": c, "threshold": "BLOCK_NONE"} for c in (
-                "HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-                "HARM_CATEGORY_DANGEROUS_CONTENT")],
-        }
-        waits = 0
+    def complete(self, system, user, temperature):
         while True:
             model = self._pick()
-            url = "%s/models/%s:generateContent" % (GEMINI_BASE, model)
-            try:
-                d = _http(url, body, {"x-goog-api-key": self.key})
-            except ApiError as e:
-                if e.status in (401, 403) and "key" in e.message.lower():
-                    raise ToolError("The Gemini API key was rejected (%s)." % e.message)
-                if e.status in (400, 403, 404) and len(self.models) > 1 and \
-                        any(w in e.message.lower() for w in ("not found", "not supported", "no longer", "permission")):
-                    self.log("Model %s is not available for this key, trying %s" % (model, self.models[1]))
-                    self.models.pop(0)
-                    continue
-                if e.status in (429, 500, 502, 503, 504, 0):
-                    waits += 1
-                    if waits > 8:
-                        raise ToolError("Gemini keeps refusing (%s). This is usually the free-tier limit - progress is "
-                                        "saved, run it again in a few minutes (or tomorrow if the daily limit is "
-                                        "used up)." % e.message[:160])
-                    wait = e.retry if e.retry else min(60, 3 * 2 ** waits)
-                    self.log("Gemini is busy (%s) - waiting %d s ..." % (e.status or "offline", wait))
-                    time.sleep(min(wait + 1, 90))
-                    continue
-                raise ToolError("Gemini error: %s" % e)
-            cands = d.get("candidates") or []
+            variants = thinking_variants(model)
+            if model in self.tv_ok:
+                variants = [self.tv_ok[model]]
+            result = None
+            for tv in variants:
+                gc = {"temperature": temperature, "responseMimeType": "application/json", "maxOutputTokens": 8192}
+                if tv:
+                    gc["thinkingConfig"] = tv
+                body = {"systemInstruction": {"parts": [{"text": system}]},
+                        "contents": [{"role": "user", "parts": [{"text": user}]}], "generationConfig": gc,
+                        "safetySettings": [{"category": c, "threshold": "BLOCK_NONE"} for c in (
+                            "HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH",
+                            "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT")]}
+                try:
+                    result = _http("%s/models/%s:generateContent" % (GEMINI_BASE, model), body,
+                                   {"x-goog-api-key": self.key}, timeout=75)
+                    self.tv_ok[model] = tv
+                    break
+                except ApiError as e:
+                    if e.kind == "other" and e.status == 400 and "thinking" in e.message.lower() and tv is not None:
+                        continue                         # this model does not know that setting: try the next one
+                    if e.kind == "model" and len(self.models) > 1:
+                        self.log("Model %s is not available for this key, trying %s" % (model, self.models[1]))
+                        self.models.pop(0)
+                        result = False
+                        break
+                    raise
+            if result is False:
+                continue
+            if result is None:
+                raise ApiError("other", 400, "the model rejected the request")
+            cands = result.get("candidates") or []
             if not cands:
-                raise ValueError("blocked or empty answer: %s" % json.dumps(d.get("promptFeedback", d))[:200])
+                raise ValueError("blocked or empty answer: %s" % json.dumps(result.get("promptFeedback", result))[:200])
             if cands[0].get("finishReason") == "MAX_TOKENS":
                 raise ValueError("answer too long")
-            text = "".join(p.get("text", "") for p in cands[0].get("content", {}).get("parts", []))
-            return text
-
-    def translate(self, items, context, temperature=0.3, extra=""):
-        """items: [(id, text)] -> {id: translation}. Raises ValueError for a bad answer."""
-        payload = {"target_language": LANG_NAMES[self.lang], "context": context,
-                   "lines": [{"id": i, "text": t} for i, t in items]}
-        if extra:
-            payload["note"] = extra
-        text = self._generate(json.dumps(payload, ensure_ascii=False), temperature).strip()
-        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
-        data = json.loads(text)
-        if isinstance(data, dict):
-            data = data.get("lines") or data.get("translations") or list(data.values())[0]
-        out = {}
-        for it in data:
-            out[int(it["id"])] = str(it["text"]).strip()
-        want = {i for i, _ in items}
-        if set(out) != want:
-            raise ValueError("answer does not match the request (%d of %d lines)" % (len(set(out) & want), len(want)))
-        return out
+            return "".join(p.get("text", "") for p in cands[0].get("content", {}).get("parts", []))
 
 
-# --------------------------------------------------------------------------- google cloud translation
-class GCloud:
-    def __init__(self, key, lang, log=print):
-        self.key, self.lang, self.log = key, lang, log
+# --------------------------------------------------------------------------- openai-compatible (Groq, OpenRouter, ...)
+_SKIP = ("whisper", "guard", "embed", "tts", "moderation", "orpheus", "rerank", "image", "vision", "audio", "speech")
 
-    def translate(self, items):
-        url = GCLOUD_URL + "?" + urllib.parse.urlencode({"key": self.key})
-        waits = 0
+
+class OpenAICompat(LLM):
+    def __init__(self, key, model="auto", lang="my", log=print, preset="groq", base=""):
+        LLM.__init__(self, lang, log)
+        self.key, self.model = key, (model or "auto")
+        self.preset = PRESETS.get(preset, PRESETS["custom"])
+        self.base = (base or self.preset["base"]).rstrip("/")
+        self.name = self.preset["label"] if preset != "custom" else "the translator"
+        if not self.base:
+            raise ToolError("Enter the service address (for example https://api.groq.com/openai/v1) in Settings.")
+
+    def model_name(self):
+        return self.model
+
+    def _headers(self):
+        h = {"Authorization": "Bearer " + self.key}
+        if "openrouter" in self.base:
+            h["X-Title"] = "Burmese Dub"
+        return h
+
+    def _pick(self):
+        if self.model != "auto":
+            return self.model
+        d = self._retrying(lambda: _http(self.base + "/models", headers=self._headers(), timeout=25))
+        ids = [m.get("id", "") for m in (d.get("data") or d.get("models") or []) if isinstance(m, dict)]
+        ids = [i for i in ids if i and not any(s in i.lower() for s in _SKIP)]
+        if self.preset["free_only"]:
+            ids = [i for i in ids if i.endswith(":free")]
+        if not ids:
+            raise ToolError("%s lists no usable chat model for this key. Type a model name in Settings." % self.name)
+        for pref in self.preset["prefer"]:
+            for i in ids:
+                if pref in i.lower():
+                    self.model = i
+                    return i
+        self.model = ids[0]
+        return self.model
+
+    def complete(self, system, user, temperature):
+        model = self._pick()
+        body = {"model": model, "temperature": temperature, "max_tokens": 8000,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        d = _http(self.base + "/chat/completions", body, self._headers(), timeout=90)
+        ch = (d.get("choices") or [{}])[0]
+        if ch.get("finish_reason") == "length":
+            raise ValueError("answer too long")
+        text = (ch.get("message") or {}).get("content") or ""
+        if not text.strip():
+            raise ValueError("empty answer")
+        return text
+
+
+# --------------------------------------------------------------------------- mymemory (no key)
+class MyMemory:
+    llm = False
+    batch_size = 1
+    name = "MyMemory"
+
+    def __init__(self, lang, email="", log=print):
+        self.lang, self.email, self.log = lang, email, log
+
+    def model_name(self):
+        return "MyMemory"
+
+    @staticmethod
+    def source_code(text):
+        if re.search(r"[\u3040-\u30ff]", text):
+            return "ja"
+        if re.search(r"[\uac00-\ud7af]", text):
+            return "ko"
+        if re.search(r"[\u3400-\u9fff]", text):
+            return "zh-CN"
+        return "en"
+
+    def _one(self, text):
+        params = {"q": text, "langpair": "%s|%s" % (self.source_code(text), self.lang)}
+        if self.email:
+            params["de"] = self.email
+        offline = 0
         while True:
             try:
-                d = _http(url, {"q": [t for _, t in items], "target": self.lang, "format": "text"})
+                d = _http(MYMEMORY_URL + "?" + urllib.parse.urlencode(params), timeout=30)
                 break
             except ApiError as e:
-                if e.status in (400, 401, 403) and e.status != 429:
-                    raise ToolError("Google Cloud Translation refused the request: %s" % e.message)
-                waits += 1
-                if waits > 6:
-                    raise ToolError("Google Cloud Translation is not answering: %s" % e)
-                time.sleep(min(30, 2 ** waits))
-        tr = d["data"]["translations"]
-        if len(tr) != len(items):
-            raise ToolError("Google Cloud Translation returned %d of %d lines." % (len(tr), len(items)))
-        return {i: html.unescape(t["translatedText"]).strip() for (i, _), t in zip(items, tr)}
+                if e.kind in ("offline", "timeout", "busy", "rate_minute"):
+                    offline += 1
+                    if offline >= 3:
+                        raise ToolError(explain(e, self.name))
+                    _sleep(3 * offline)
+                    continue
+                raise (DailyLimit if e.kind in ("rate", "rate_day") else ToolError)(explain(e, self.name))
+        status = int(d.get("responseStatus") or 200)
+        if status == 429 or d.get("quotaFinished"):
+            raise DailyLimit("The daily limit of MyMemory is used up (about 5,000 characters a day; adding an email in "
+                             "Settings raises it to 50,000). Finished lines are saved.")
+        if status != 200:
+            raise ToolError("MyMemory: %s" % (d.get("responseDetails") or status))
+        out = html.unescape((d.get("responseData") or {}).get("translatedText") or "").strip()
+        if not out:
+            raise ToolError("MyMemory returned an empty translation.")
+        return out
+
+    def translate(self, items, context=None, temperature=0.0, extra=""):
+        res = {}
+        for i, t in items:
+            pieces = [t] if len(t.encode("utf-8")) <= 450 else re.split(r"(?<=[。！？.!?])\s*", t)
+            res[i] = " ".join(self._one(p) for p in pieces if p.strip())
+            _sleep(0.15)
+        return res
+
+
+# --------------------------------------------------------------------------- factory + test
+def make_provider(provider, key, model, lang, log=print, extra=None):
+    extra = extra or {}
+    if provider == "gemini":
+        return Gemini(key, model, lang, log)
+    if provider == "openai":
+        return OpenAICompat(key, model, lang, log, extra.get("preset", "groq"), extra.get("base", ""))
+    if provider == "mymemory":
+        return MyMemory(lang, extra.get("email", ""), log)
+    raise ToolError("Unknown translator: %s" % provider)
+
+
+def needs_key(provider):
+    return provider != "mymemory"
+
+
+def check_provider(provider, key, model="auto", extra=None, lang="my"):
+    """One tiny REAL request (a two-line sample). Never raises for API problems: returns
+    {ok, message, limit: None|minute|day|unknown, model, seconds, sample}."""
+    t0 = time.time()
+    res = {"ok": False, "message": "", "limit": None, "model": "", "seconds": 0, "sample": ""}
+    if needs_key(provider) and not key:
+        res["message"] = "No key saved yet."
+        return res
+    msgs = []
+    try:
+        prov = make_provider(provider, key, model, lang, msgs.append, extra)
+        out = prov.translate([(1, "He never imagined this day would come."), (2, "He waited 25 years.")], [])
+        res.update(ok=True, model=prov.model_name(), sample="\n".join(_clean(out[i], lang) for i in sorted(out)))
+        res["message"] = "Working. Model: %s" % prov.model_name()
+    except DailyLimit as e:
+        res.update(limit="day", message=str(e))
+    except ToolError as e:
+        text = str(e)
+        res["limit"] = "minute" if "per-minute" in text else ("unknown" if "free limit is reached" in text else None)
+        res["message"] = text
+    except ValueError as e:
+        res["message"] = "The translator answered, but not in a usable form (%s). Try another model." % e
+    except Cancelled:
+        res["message"] = "Cancelled."
+    res["seconds"] = round(time.time() - t0, 1)
+    return res
 
 
 # --------------------------------------------------------------------------- driver
@@ -276,64 +579,56 @@ def _clean(tr, lang):
     return tr
 
 
-def translate_srt(src_path, dst_path, lang, provider="gemini", key="", model="auto", progress=None, log=print):
-    """Translate every line of an SRT. Timestamps and numbering stay exactly as in the source.
-    Returns a small stats dict. Finished lines are cached, so a stopped run continues where it stopped."""
+def translate_srt(src_path, dst_path, lang, provider="gemini", key="", model="auto", progress=None, log=print,
+                  extra=None):
+    """Translate every line of an SRT. Timestamps stay exactly as in the source. Finished lines are cached, so a
+    stopped run continues where it stopped. Returns a small stats dict."""
     if lang not in LANG_NAMES:
         raise ToolError("Target language must be 'my' (Burmese) or 'en' (English).")
-    if not key:
-        raise ToolError("No API key yet. Open Settings and paste your %s key." %
-                        ("Gemini" if provider == "gemini" else "Google Cloud Translation"))
-    cues, issues = load_srt(src_path)
+    if needs_key(provider) and not key:
+        raise ToolError("No API key yet. Open Settings and paste your %s key." % PROVIDER_LABELS.get(provider, provider))
+    cues, _ = load_srt(src_path)
     if not cues:
         raise ToolError("The SRT has no subtitle lines.")
     texts = [" ".join(c.text.split()) for c in cues]
+    pid = provider if provider != "openai" else "openai:" + (extra or {}).get("preset", "")
     cache = Cache()
-    prov = Cache.key
     result, todo = {}, []
     for i, t in enumerate(texts):
         if not t:
             result[i] = ""
             continue
-        k = prov(provider, lang, t)
+        k = Cache.key(pid, lang, t)
         if k in cache.data:
             result[i] = cache.data[k]
         else:
             todo.append(i)
-    cached = len(result)
-    total = len(texts)
+    cached, total = len(result), len(texts)
     if progress:
         progress(cached, total)
+    prov = make_provider(provider, key, model, lang, log, extra)
     if todo:
-        log("Translating %d lines (%d already done) with %s ..." % (len(todo), cached, provider))
-    gem = Gemini(key, model, lang, log) if provider == "gemini" else None
-    gc = GCloud(key, lang, log) if provider == "gcloud" else None
-    batch_size = 25 if (lang == "my" and gem) else (40 if gem else 100)
+        log("Translating %d lines (%d already done) with %s ..." % (len(todo), cached, prov.name))
+    batch_size = getattr(prov, "batch_size", None) or (20 if lang == "my" else 30)
 
     def context_for(i):
-        ctx = []
-        for j in range(max(0, i - 3), i):
-            if j in result and result[j] and texts[j]:
-                ctx.append({"source": texts[j], "translation": result[j]})
-        return ctx
+        return [{"source": texts[j], "translation": result[j]} for j in range(max(0, i - 3), i)
+                if j in result and result[j] and texts[j]]
 
-    def run(ids, depth=0):
+    def run(ids):
         items = [(i, texts[i]) for i in ids]
         try:
-            if gem:
-                out = gem.translate(items, context_for(ids[0]))
-            else:
-                out = gc.translate(items)
+            out = prov.translate(items, context_for(ids[0]))
         except ValueError as e:
             if len(ids) > 1:
                 h = len(ids) // 2
-                run(ids[:h], depth + 1)
-                run(ids[h:], depth + 1)
+                run(ids[:h])
+                run(ids[h:])
                 return
+            out = None
             for attempt in range(3):                       # one line: try again, a bit more creative each time
                 try:
-                    out = gem.translate(items, context_for(ids[0]), 0.3 + 0.3 * attempt,
-                                        "Translate this line completely.") if gem else None
+                    out = prov.translate(items, context_for(ids[0]), 0.3 + 0.3 * attempt, "Translate this line completely.")
                     break
                 except ValueError:
                     out = None
@@ -341,19 +636,18 @@ def translate_srt(src_path, dst_path, lang, provider="gemini", key="", model="au
                 raise ToolError("Could not get a valid translation for line %d: %s" % (cues[ids[0]].index, e))
         for i, tr in out.items():
             result[i] = _clean(tr, lang)
-        # skipped-words guard: ask again, one line at a time, for suspiciously short answers
-        for i in ids:
-            if gem and looks_short(texts[i], result[i]):
+        for i in ids:                                       # skipped-words guard (AI translators only)
+            if prov.llm and looks_short(texts[i], result[i]):
                 try:
-                    again = gem.translate([(i, texts[i])], context_for(i), 0.2,
-                                          "Your previous answer was too short. Translate EVERY word of this line.")
+                    again = prov.translate([(i, texts[i])], context_for(i), 0.2,
+                                           "Your previous answer was too short. Translate EVERY word of this line.")
                     cand = _clean(again[i], lang)
                     if len(cand) > len(result[i]):
                         result[i] = cand
                 except ValueError:
                     pass
         for i in ids:
-            cache.data[prov(provider, lang, texts[i])] = result[i]
+            cache.data[Cache.key(pid, lang, texts[i])] = result[i]
         cache.save()
         if progress:
             progress(len(result), total)
@@ -362,11 +656,10 @@ def translate_srt(src_path, dst_path, lang, provider="gemini", key="", model="au
         run(todo[s:s + batch_size])
     if progress:
         progress(total, total)
-
     missing = [cues[i].index for i, t in enumerate(texts) if t and not result.get(i)]
     if missing:
         raise ToolError("Some lines came back empty: %s" % missing[:10])
     digits = sum(1 for i in result if has_digits(result[i]))
-    out_cues = [Cue(c.index, c.start, c.end, result.get(i, "")) for i, c in enumerate(cues)]
-    write_srt(out_cues, dst_path)
-    return {"lines": total, "cached": cached, "digits_left": digits, "model": (gem.models[0] if gem and gem.models else provider)}
+    write_srt([Cue(c.index, c.start, c.end, result.get(i, "")) for i, c in enumerate(cues)], dst_path)
+    return {"lines": total, "cached": cached, "digits_left": digits, "model": prov.model_name() or provider,
+            "provider": provider}

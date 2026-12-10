@@ -10,6 +10,7 @@ TMP_DIR = os.path.join(APP_DIR, "tmp")
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
 VOICE_CACHE = os.path.join(APP_DIR, "edge_voices.json")
 ERROR_LOG = os.path.join(APP_DIR, "error.log")
+HISTORY_FILE = os.path.join(APP_DIR, "history.json")
 
 # Internal working format for every speech clip and for the assembled track.
 SAMPLE_RATE = 24000
@@ -50,9 +51,12 @@ DEFAULTS = {
     "lang": "en",
     "engine": "edge",
     "voices": {},
-    "api_keys": {},            # {"gemini": "...", "gcloud": "..."}  (stored only on this phone)
-    "translate_provider": "gemini",   # gemini (LLM, follows the style rules) | gcloud (Google Cloud Translation)
-    "translate_model": "auto",        # auto = newest non-lite Gemini flash that the key can use
+    "api_keys": {},            # {"gemini": "...", "openai": "..."}  (stored only on this phone)
+    "translate_provider": "gemini",   # gemini | openai (Groq / OpenRouter / Cerebras ...) | mymemory (no key)
+    "translate_model": "auto",        # Gemini model: auto = newest non-lite flash that the key can use
+    "openai": {"preset": "groq", "base": "", "model": "auto"},
+    "mymemory_email": "",             # optional: raises MyMemory's daily limit from 5,000 to 50,000 characters
+    "stage_rate": {},                 # learned seconds-per-video-second of every stage (finish-time estimate)
     "look": None,                     # blur box + caption settings (see look.py)
     "v_speed": 1.3,           # video mode: EVERY dubbed clip is played at this speed
     "v_max_slow": 2.0,        # video mode: max slow-down of the picture (2.0 = half speed)

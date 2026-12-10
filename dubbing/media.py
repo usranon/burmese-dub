@@ -3,10 +3,41 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 
 
 class ToolError(RuntimeError):
     """A readable error that is shown to the user without a traceback."""
+
+
+class Cancelled(KeyboardInterrupt):
+    """The user pressed Cancel in the app (a KeyboardInterrupt, so every existing 'stopped' handler copes)."""
+
+
+_ACTIVE = set()
+_ACTIVE_LOCK = threading.Lock()
+
+
+def track(proc):
+    """Remember a running child process so Cancel can stop it at once."""
+    with _ACTIVE_LOCK:
+        _ACTIVE.add(proc)
+    return proc
+
+
+def untrack(proc):
+    with _ACTIVE_LOCK:
+        _ACTIVE.discard(proc)
+
+
+def kill_active():
+    with _ACTIVE_LOCK:
+        procs = list(_ACTIVE)
+    for p in procs:
+        try:
+            p.terminate()
+        except OSError:
+            pass
 
 
 def need(tool):
@@ -99,8 +130,8 @@ def ffmpeg_progress(args, total, on_progress, what="ffmpeg", cwd=None):
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
            "-progress", "pipe:1", "-nostats"] + list(args)
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                stdin=subprocess.DEVNULL, universal_newlines=True, errors="replace", cwd=cwd)
+        proc = track(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      stdin=subprocess.DEVNULL, universal_newlines=True, errors="replace", cwd=cwd))
     except FileNotFoundError:
         raise ToolError("'ffmpeg' not found. In Termux run: pkg install ffmpeg")
     try:
@@ -115,6 +146,8 @@ def ffmpeg_progress(args, total, on_progress, what="ffmpeg", cwd=None):
     except KeyboardInterrupt:
         proc.terminate()
         raise
+    finally:
+        untrack(proc)
     if proc.returncode != 0:
         raise ToolError("%s failed (exit %d):\n%s" % (what, proc.returncode,
                                                     "\n".join(err.strip().splitlines()[-6:])))

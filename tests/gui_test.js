@@ -60,12 +60,22 @@ const app = require(path.join(__dirname, "..", "web", "app.js"));
   els.segVoice.fire("click", { target: els.segVoice.children[1] });
   check("female voice = index 1", app.S.voice === 1);
 
-  // settings: save the key
+  // settings: save the key -> it is tested automatically
   els.btnSettings.onclick();
   check("settings sheet opens", !els.settings._cl.has("hidden"));
   els.inpKey.value = "KEY123";
   await els.btnSaveSet.onclick();
   check("key saved (masked on screen)", await until(() => app.S.state.hasKey.gemini));
+  check("key is tested automatically and the screen says it works, with a sample",
+        els.testBox._cl.has("ok") && els.testBox.textContent.includes("It works") && els.testBox.textContent.includes("MY:"));
+  els.segProv.fire("click", { target: els.segProv.children[2] });
+  check("MyMemory shows its own fields (no key box)", !els.fMM._cl.has("hidden") && els.fGemini._cl.has("hidden"));
+  await els.btnSaveSet.onclick();
+  check("MyMemory (no key, no card) saves and tests fine", els.testBox._cl.has("ok") && els.testBox.textContent.includes("MM:"));
+  els.segProv.fire("click", { target: els.segProv.children[0] });
+  await els.btnSaveSet.onclick();
+  check("back to Gemini: still works with the saved key", els.testBox._cl.has("ok") && app.S.state.provider === "gemini");
+  els.setClose.onclick();
 
   // video picker: 10 most recent
   els.btnPick.onclick();
@@ -111,12 +121,34 @@ const app = require(path.join(__dirname, "..", "web", "app.js"));
   // start + finish a job
   await els.btnStart.onclick();
   check("progress screen appears", await until(() => !els.progress._cl.has("hidden") && els.main._cl.has("hidden")));
-  const done = await until(() => els.pResult.className === "result" || els.pResult.className === "result err", 120000);
+  const etaSeen = new Set();
+  const done = await until(() => { etaSeen.add(els.pEta.textContent); return els.pResult.className === "result" || els.pResult.className === "result err"; }, 120000);
+  check("progress screen shows a finish-time line (%s)".replace("%s", [...etaSeen].filter(Boolean)[0] || "none"), [...etaSeen].some((t) => /Estimating|left/.test(t)));
   check("job finishes and shows where the video is (%s)".replace("%s", (els.pResult.textContent || "").split("\n").pop()), done && els.pResult.className === "result" && els.pResult.textContent.includes("_dubbed_en.mp4"));
   check("progress bar is full", els.pBar.style.width === "100%");
   check("Cancel hidden / 'Dub another' shown when finished", els.btnCancel._cl.has("hidden") && !els.btnAgain._cl.has("hidden"));
   els.btnAgain.onclick();
-  check("'Dub another video' returns to the main screen", !els.main._cl.has("hidden"));
+  check("'Back to start' returns to the main screen", !els.main._cl.has("hidden"));
+
+  // history under the Start button
+  check("history lists the finished project", await until(() => els.histList.children.length > 0 && els.histList.children[0].children[0].textContent.includes("clip.mp4")));
+  const wrap = els.histList.children[0];
+  check("history entry shows a check mark", wrap.children[0].children[0].textContent === "\u2713");
+  app.S.info = null; app.S.lang = "my";
+  wrap.children[1].children[0].children[0].onclick();            // "Dub again"
+  check("'Dub again' loads the video and its settings again", await until(() => app.S.info && app.S.info.name === "clip.mp4" && app.S.lang === "en"));
+
+  // Cancel returns to the start screen and another project can be started
+  await els.btnStart.onclick();
+  check("second project starts", await until(() => !els.progress._cl.has("hidden")));
+  await els.btnCancel.onclick();
+  check("Cancel goes straight back to the start screen", await until(() => !els.main._cl.has("hidden") && els.progress._cl.has("hidden"), 20000));
+  check("screen says it was cancelled", /Cancelled/.test(els.banner.textContent));
+  check("Cancel button is usable again for the next project", els.btnCancel.disabled === false);
+  await els.btnStart.onclick();
+  check("another project can be started after a cancel", await until(() => !els.progress._cl.has("hidden")));
+  await els.btnCancel.onclick();
+  await until(() => !els.main._cl.has("hidden"), 20000);
   console.log(failed ? failed + " GUI TEST(S) FAILED" : "GUI TESTS PASSED");
   process.exit(failed ? 1 : 0);
 })();

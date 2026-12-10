@@ -5,10 +5,17 @@ const $ = (id) => document.getElementById(id);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const fmtTime = (s) => { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
 const fmtMB = (b) => (b / 1e6).toFixed(1) + " MB";
+function fmtEta(s) {
+  if (s < 60) return "less than a minute";
+  if (s < 3600) return Math.round(s / 60) + " min";
+  return Math.floor(s / 3600) + " h " + Math.round((s % 3600) / 60) + " min";
+}
+const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const stamp = (t) => { const d = new Date(t * 1000); return d.toLocaleDateString([], { month: "short", day: "numeric" }) + " " + clock(t); };
 
 const S = {
   state: null, info: null, lang: "en", voice: 0, t: 1, active: "blur", look: null, poll: null,
-  pick: "recent", browsePath: "", saveTimer: null,
+  pick: "recent", browsePath: "", saveTimer: null, cancelling: false, settingsProv: "gemini",
 };
 
 async function api(path, body) {
@@ -153,25 +160,89 @@ async function chooseVideo(path) {
   } catch (e) { oops(e); }
 }
 
+function ready() { return !!(S.state && S.state.hasKey[S.state.provider]); }
 function updateStart() {
-  const prov = S.state ? S.state.provider : "gemini";
-  const ok = S.info && S.state && S.state.hasKey[prov];
-  $("btnStart").disabled = !ok;
-  if (S.info && S.state && !S.state.hasKey[prov]) banner("Add your translator API key first: tap the gear icon at the top.", true);
+  $("btnStart").disabled = !(S.info && ready());
+  if (S.info && S.state && !ready()) banner("Add your translator key first: tap the gear icon at the top.", true);
 }
 
 /* ---------------------------------------------------------------- settings */
 const PROV_HELP = {
-  gemini: "Gemini follows the style rules: native-sounding Burmese or English, nothing skipped, every number written as words. Free key: aistudio.google.com/apikey",
-  gcloud: "Google Cloud Translation is plain machine translation (free for the first 500,000 characters a month). It needs a Google Cloud project with the Cloud Translation API enabled. Numbers are turned into words afterwards.",
+  gemini: "Best quality: follows the style rules (native Burmese/English, nothing skipped, numbers as words). Free key, no card: aistudio.google.com/apikey",
+  openai: "Free AI services that need no card. Pick one, make a free account, paste its key. Quality in Burmese varies - the test shows a sample.",
+  mymemory: "No key and no account. Plain machine translation: lowest quality, about 5,000 characters a day (50,000 with an email).",
 };
-function showSettings() {
-  const st = S.state, p = st.provider;
+function showProvFields(p) {
+  S.settingsProv = p;
   segSet("segProv", p);
   $("provHelp").textContent = PROV_HELP[p];
-  $("keyState").textContent = st.keys[p] ? "(saved: " + st.keys[p] + ")" : "(not saved yet)";
-  $("inpKey").value = ""; $("inpModel").value = st.model === "auto" ? "" : st.model;
+  $("fGemini").classList.toggle("hidden", p !== "gemini");
+  $("fOpenAI").classList.toggle("hidden", p !== "openai");
+  $("fMM").classList.toggle("hidden", p !== "mymemory");
+  const st = S.state;
+  $("keyState").textContent = st.keys.gemini ? "(saved: " + st.keys.gemini + ")" : "(not saved yet)";
+  $("keyState2").textContent = st.keys.openai ? "(saved: " + st.keys.openai + ")" : "(not saved yet)";
+  const preset = $("selPreset").value, pr = (st.presets || []).find((x) => x.id === preset);
+  $("rowBase").classList.toggle("hidden", preset !== "custom");
+  if (p === "openai" && pr && pr.get) $("provHelp").textContent += " Get a key: " + pr.get;
+}
+function showSettings() {
+  const st = S.state, o = st.openai || {};
+  $("selPreset").innerHTML = "";
+  (st.presets || []).forEach((p) => { const op = document.createElement("option"); op.value = p.id; op.textContent = p.label; $("selPreset").append(op); });
+  $("selPreset").value = o.preset || "groq";
+  $("inpBase").value = o.base || ""; $("inpModel2").value = o.model && o.model !== "auto" ? o.model : "";
+  $("inpModel").value = st.model === "auto" ? "" : st.model;
+  $("inpEmail").value = st.mymemoryEmail || "";
+  $("inpKey").value = ""; $("inpKey2").value = "";
+  $("verLbl").textContent = st.version || "";
+  $("testBox").classList.add("hidden"); $("updMsg").textContent = "";
+  showProvFields(st.provider);
   $("settings").classList.remove("hidden");
+}
+function renderTest(r) {
+  const b = $("testBox");
+  b.classList.remove("hidden", "ok", "warn", "bad");
+  if (r.ok) {
+    b.classList.add("ok");
+    b.textContent = "\u2713 It works (" + r.model + ", " + r.seconds + " s).\nSample translation:\n" + r.sample;
+  } else if (r.limit) {
+    b.classList.add("warn");
+    b.textContent = (r.limit === "day" ? "Daily limit reached. " : r.limit === "minute" ? "Per-minute limit reached. " : "Free limit reached. ") + "The key itself is fine.\n" + r.message;
+  } else {
+    b.classList.add("bad");
+    b.textContent = "\u2717 Not working.\n" + r.message;
+  }
+}
+async function saveAndTest() {
+  const p = S.settingsProv, body = { provider: p, api_keys: {} };
+  if (p === "gemini") { if ($("inpKey").value.trim()) body.api_keys.gemini = $("inpKey").value.trim(); body.model = $("inpModel").value.trim() || "auto"; }
+  if (p === "openai") {
+    if ($("inpKey2").value.trim()) body.api_keys.openai = $("inpKey2").value.trim();
+    body.openai = { preset: $("selPreset").value, base: $("inpBase").value.trim(), model: $("inpModel2").value.trim() || "auto" };
+  }
+  if (p === "mymemory") body.mymemory_email = $("inpEmail").value.trim();
+  const btn = $("btnSaveSet");
+  btn.disabled = true; btn.textContent = "Testing ...";
+  const box = $("testBox"); box.className = "testbox warn"; box.textContent = "Saving and testing with a small real request ...";
+  try {
+    S.state = await api("/api/settings", body);
+    showProvFields(p);
+    renderTest(await api("/api/test", { provider: p }));
+    banner("", false); updateStart();
+  } catch (e) { box.className = "testbox bad"; box.textContent = e.message; }
+  btn.disabled = false; btn.textContent = "Save & test";
+}
+async function checkUpdate() {
+  $("updMsg").textContent = "Checking ...";
+  try {
+    const r = await api("/api/update", {});
+    if (!r.changed) { $("updMsg").textContent = "You have the newest version."; return; }
+    $("updMsg").textContent = "Updated. Restarting the app ...";
+    setTimeout(async function wait() {
+      try { await api("/api/ping"); location.reload(); } catch (e) { setTimeout(wait, 1500); }
+    }, 2500);
+  } catch (e) { $("updMsg").textContent = e.message; }
 }
 
 /* ---------------------------------------------------------------- job */
@@ -179,10 +250,21 @@ function showProgress(on) {
   $("main").classList.toggle("hidden", on);
   $("progress").classList.toggle("hidden", !on);
 }
+function resetCancelButton() { $("btnCancel").disabled = false; $("btnCancel").textContent = "Cancel"; }
 function renderJob(j) {
+  if (S.cancelling && j.state !== "running") {          // Cancel: go straight back to the start screen
+    S.cancelling = false; resetCancelButton(); showProgress(false);
+    banner("Cancelled. You can start another project.", true);
+    if (S.poll) { clearInterval(S.poll); S.poll = null; }
+    loadHistory();
+    return;
+  }
   $("pBar").style.width = (j.percent || 0) + "%";
-  $("pTitle").textContent = j.state === "running" ? (j.stage || "Starting ...") : j.state === "done" ? "Finished" : j.state === "cancelled" ? "Cancelled" : "Stopped";
-  $("pText").textContent = Math.round(j.percent || 0) + "%  \u00b7  " + fmtTime(j.seconds || 0);
+  $("pTitle").textContent = j.cancelling ? "Cancelling ..." : j.state === "running" ? (j.stage || "Starting ...") : j.state === "done" ? "Finished" : j.state === "cancelled" ? "Cancelled" : "Stopped";
+  $("pText").textContent = Math.round(j.percent || 0) + "%  \u00b7  " + fmtTime(j.seconds || 0) + " so far";
+  if (j.state === "running" && !j.cancelling) {
+    $("pEta").textContent = j.eta == null ? "Estimating the finish time ..." : "About " + fmtEta(j.eta) + " left  \u00b7  done around " + clock(j.finish_at);
+  } else $("pEta").textContent = "";
   const log = $("pLog"); log.textContent = (j.log || []).slice(-14).join("\n"); log.scrollTop = log.scrollHeight;
   const running = j.state === "running";
   $("btnCancel").classList.toggle("hidden", !running);
@@ -193,11 +275,50 @@ function renderJob(j) {
   } else if (j.state === "error") {
     res.className = "result err"; res.textContent = j.error || "Something went wrong."; res.style.whiteSpace = "pre-wrap";
   } else res.className = "result hidden";
-  if (!running && S.poll) { clearInterval(S.poll); S.poll = null; }
+  if (!running && S.poll) { clearInterval(S.poll); S.poll = null; loadHistory(); }
 }
 function poll() {
   if (S.poll) return;
-  S.poll = setInterval(async () => { try { renderJob(await api("/api/job")); } catch (e) { /* server restarting */ } }, 1000);
+  S.poll = setInterval(async () => { try { renderJob(await api("/api/job")); } catch (e) { /* server busy */ } }, 1000);
+}
+
+/* ---------------------------------------------------------------- history */
+const ICON = { done: "\u2713", error: "\u2717", cancelled: "\u23f9", running: "\u2026" };
+function fmtDur(s) { return s < 60 ? s + " s" : Math.round(s / 60) + " min"; }
+async function loadHistory() {
+  let items = [];
+  try { items = await api("/api/history"); } catch (e) { return; }
+  const box = $("histList");
+  box.innerHTML = "";
+  if (!items.length) { box.textContent = "Nothing yet. Finished and stopped projects appear here."; return; }
+  items.forEach((h) => {
+    const wrap = document.createElement("div"); wrap.className = "hist";
+    const head = document.createElement("button"); head.className = "head";
+    const ico = document.createElement("span"); ico.className = "ico " + h.state; ico.textContent = ICON[h.state] || "";
+    head.append(ico); head.append(h.name);
+    const sm = document.createElement("small");
+    sm.textContent = (h.lang === "my" ? "Burmese" : "English") + " \u00b7 " + stamp(h.started) + (h.seconds ? " \u00b7 took " + fmtDur(h.seconds) : "") + (h.state === "running" ? " \u00b7 running" : "");
+    head.append(sm);
+    const more = document.createElement("div"); more.className = "more hidden";
+    more.textContent = h.state === "done" ? "Saved: " + h.output : h.state === "error" ? (h.error || "Stopped with an error.") : h.state === "cancelled" ? "Cancelled." : "Still running.";
+    const btns = document.createElement("div"); btns.className = "btns";
+    const again = document.createElement("button"); again.textContent = "Dub again";
+    again.onclick = () => dubAgain(h);
+    const rm = document.createElement("button"); rm.className = "ghost"; rm.textContent = "Remove";
+    rm.onclick = async () => { try { await api("/api/history/remove", { id: h.id }); loadHistory(); } catch (e) { oops(e); } };
+    btns.append(again); btns.append(rm); more.append(btns);
+    head.onclick = () => more.classList.toggle("hidden");
+    wrap.append(head); wrap.append(more); box.append(wrap);
+  });
+}
+async function dubAgain(h) {
+  await chooseVideo(h.video);
+  if (!S.info) return;
+  S.lang = h.lang || "en"; S.voice = h.voice || 0;
+  segSet("segLang", S.lang); segSet("segVoice", S.voice);
+  $("chkMirror").checked = h.mirror !== false;
+  if (h.look) { S.look = JSON.parse(JSON.stringify(h.look)); syncControls(); }
+  window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 /* ---------------------------------------------------------------- start */
@@ -206,6 +327,7 @@ async function init() {
   S.look = JSON.parse(JSON.stringify(S.state.look));
   const vs = S.state.voices.en; $("segVoice").children[0].textContent = vs[0].split(" (")[0]; $("segVoice").children[1].textContent = vs[1].split(" (")[0];
   syncControls();
+  loadHistory();
   if (S.state.busy) { showProgress(true); renderJob(await api("/api/job")); poll(); }
 }
 
@@ -214,7 +336,8 @@ window.addEventListener("load", () => {
   seg("segVoice", (v) => { S.voice = +v; });
   seg("segEdit", (v) => { S.active = v; renderBoxes(); });
   seg("segPick", (v) => { S.pick = v; v === "recent" ? listRecent() : listBrowse(S.browsePath); });
-  seg("segProv", (v) => { S.state.provider = v; $("provHelp").textContent = PROV_HELP[v]; $("keyState").textContent = S.state.keys[v] ? "(saved: " + S.state.keys[v] + ")" : "(not saved yet)"; });
+  seg("segProv", (v) => showProvFields(v));
+  $("selPreset").onchange = () => showProvFields("openai");
   bindBox($("blurBox"), "blur"); bindBox($("capBox"), "caption");
   $("frame").addEventListener("load", renderBoxes);
   window.addEventListener("resize", renderBoxes);
@@ -240,14 +363,8 @@ window.addEventListener("load", () => {
     $("btnPreview").disabled = false; $("btnPreview").textContent = "Preview result";
   };
 
-  $("btnSaveSet").onclick = async () => {
-    const p = S.state.provider, keys = {}, key = $("inpKey").value.trim();
-    if (key) keys[p] = key;
-    try {
-      S.state = await api("/api/settings", { provider: p, api_keys: keys, model: $("inpModel").value.trim() || "auto" });
-      $("settings").classList.add("hidden"); banner("", false); updateStart();
-    } catch (e) { oops(e); }
-  };
+  $("btnSaveSet").onclick = saveAndTest;
+  $("btnUpdate").onclick = checkUpdate;
 
   $("btnStart").onclick = async () => {
     banner("", false);
@@ -257,8 +374,12 @@ window.addEventListener("load", () => {
       showProgress(true); renderJob(j); poll();
     } catch (e) { oops(e); }
   };
-  $("btnCancel").onclick = () => api("/api/cancel", {}).catch(oops);
-  $("btnAgain").onclick = () => { showProgress(false); };
+  $("btnCancel").onclick = async () => {
+    S.cancelling = true; $("btnCancel").disabled = true; $("btnCancel").textContent = "Cancelling ...";
+    try { renderJob(await api("/api/cancel", {})); } catch (e) { oops(e); }
+  };
+  $("btnAgain").onclick = () => { showProgress(false); banner("", false); loadHistory(); };
+  setInterval(() => { if (!document.hidden) fetch("/api/ping").catch(() => {}); }, 20000);   // lets the server know the screen is open
   init();
 });
 

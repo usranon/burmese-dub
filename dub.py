@@ -40,19 +40,43 @@ def translate_menu():
 
 
 def settings_menu():
+    from dubbing import translate
     st = config.load_settings()
-    prov = ["gemini", "gcloud"][ui.choose("Translator", [
-        "Gemini API  (recommended: follows the style rules - native Burmese/English, nothing skipped, numbers as words)",
-        "Google Cloud Translation  (plain machine translation, free for the first 500,000 characters a month)"],
-        default=0 if st["translate_provider"] == "gemini" else 1)]
+    ids = ["gemini", "openai", "mymemory"]
+    i = ui.choose("Translator (all free, no card needed)", [
+        "Gemini API   - free key from aistudio.google.com/apikey, best quality",
+        "Groq / OpenRouter / Cerebras - free key from your free account",
+        "MyMemory     - no key at all, lowest quality, small daily limit"],
+        default=ids.index(st["translate_provider"]) if st.get("translate_provider") in ids else 0)
+    prov = ids[i]
     st["translate_provider"] = prov
+    if prov == "openai":
+        keys = list(translate.PRESETS)
+        j = ui.choose("Service", [translate.PRESETS[k]["label"] for k in keys])
+        o = dict(st.get("openai") or {})
+        o["preset"] = keys[j]
+        if keys[j] == "custom":
+            o["base"] = ui.ask("Service address (for example https://api.groq.com/openai/v1)", o.get("base", ""))
+        elif translate.PRESETS[keys[j]]["get"]:
+            print("Free key: %s" % translate.PRESETS[keys[j]]["get"])
+        st["openai"] = o
+    if prov == "mymemory":
+        st["mymemory_email"] = ui.ask("Optional email (raises the daily limit from 5,000 to 50,000 characters)",
+                                      st.get("mymemory_email", ""))
     config.save_settings(st)
-    have = bool((st.get("api_keys") or {}).get(prov))
-    if ui.yes_no("%s key %s. Enter a new one?" % (pipeline.provider_label(prov), "is saved" if have else "is missing"), not have):
-        st.setdefault("api_keys", {})[prov] = ""
-        config.save_settings(st)
-        pipeline.get_key(config.load_settings(), prov)
-    print("Saved.")
+    if translate.needs_key(prov):
+        have = bool((st.get("api_keys") or {}).get(prov))
+        if ui.yes_no("A key is %s. Enter a new one?" % ("saved" if have else "missing"), not have):
+            st.setdefault("api_keys", {})[prov] = ""
+            config.save_settings(st)
+            pipeline.get_key(config.load_settings(), prov)
+    print("\nTesting the translator with a small real request ...")
+    p, key, model, extra = pipeline.provider_args(config.load_settings())
+    res = translate.check_provider(p, key, model, extra, "my")
+    if res["ok"]:
+        print("OK - it works (%s, %.1f s). Sample translation:\n%s" % (res["model"], res["seconds"], res["sample"]))
+    else:
+        print("NOT working:\n%s" % res["message"])
 
 
 def guarded(fn):

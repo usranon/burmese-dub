@@ -6,6 +6,8 @@ import struct
 import sys
 import tempfile
 import subprocess
+import threading
+import time
 import types
 import urllib.parse
 import wave
@@ -58,43 +60,144 @@ def test_numbers_and_translate():
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests"))
     import mock_api
     srv, base = mock_api.serve()
-    translate.GEMINI_BASE, translate.GCLOUD_URL = base + "/v1beta", base + "/v2"
+    saved = (translate.GEMINI_BASE, translate.MYMEMORY_URL, translate.CACHE_FILE, translate._sleep)
     tmp = tempfile.mkdtemp()
-    old_cache, old_time = translate.CACHE_FILE, translate.time
-    translate.CACHE_FILE = os.path.join(tmp, "cache.json")
-    translate.time = types.SimpleNamespace(sleep=lambda s_: None, time=old_time.time)
+    translate.GEMINI_BASE, translate.MYMEMORY_URL = base + "/v1beta", base + "/mm"
+    translate.CACHE_FILE = os.path.join(tmp, "cache.json"); translate._sleep = lambda s_: None
     try:
         rows = []
         for i in range(1, 61):
             t = "这是第%d句话,价格是%d元。" % (i, i * 10) if i != 7 else "这是一个很长的句子 SHORT 需要完整翻译才行啊,真的。"
             rows.append("%d\n00:00:%02d,000 --> 00:00:%02d,500\n%s\n" % (i, i - 1, i - 1, t))
         src = os.path.join(tmp, "s.srt"); open(src, "w", encoding="utf-8").write("\n".join(rows))
-        mock_api.STATE.update(n429=2, drop_once=True, short_once=True, calls=0, requests=[])
+
+        # ---- Gemini: style rules, fast settings, retries, cache
+        mock_api.reset(n429=2, drop_once=True, short_once=True)
         out = os.path.join(tmp, "o.srt")
         st_ = translate.translate_srt(src, out, "my", "gemini", "KEY123", "auto", log=lambda m: None)
         cues, _ = parse_srt(open(out, encoding="utf-8").read())
-        check("translate: 60 lines, order + timestamps kept", len(cues) == 60 and all(abs(c.start - i) < 1e-6 for i, c in enumerate(cues)))
-        check("translate: newest non-lite flash model chosen automatically", st_["model"] == "gemini-3.8-flash")
-        check("translate: rate limit retried, dropped line re-asked, short answer re-asked",
+        check("gemini: 60 lines, order + timestamps kept", len(cues) == 60 and all(abs(c.start - i) < 1e-6 for i, c in enumerate(cues)))
+        check("gemini: newest non-lite flash model chosen automatically", st_["model"] == "gemini-3.8-flash")
+        check("gemini: per-minute limit waited out, dropped line re-asked, short answer re-asked",
               mock_api.STATE["n429"] == 0 and all(c.text.startswith("MY:") for c in cues) and len(cues[6].text) > 5)
-        check("translate: no digit left anywhere", not any(numwords.has_digits(c.text) for c in cues))
-        sysmsg = mock_api.STATE["requests"][0]["systemInstruction"]["parts"][0]["text"]
-        check("translate: prompt demands native style, nothing skipped, numbers as words",
+        check("gemini: no digit left anywhere", not any(numwords.has_digits(c.text) for c in cues))
+        req = mock_api.STATE["requests"][0]
+        sysmsg = req["systemInstruction"]["parts"][0]["text"]
+        check("gemini: prompt demands native style, nothing skipped, numbers as words",
               "native Burmese" in sysmsg and "Never skip" in sysmsg and "Write EVERY number as words" in sysmsg)
+        check("gemini: asks for LOW thinking (this is what made it slow before)",
+              req["generationConfig"].get("thinkingConfig") == {"thinkingLevel": "low"})
         calls = mock_api.STATE["calls"]
         translate.translate_srt(src, os.path.join(tmp, "o2.srt"), "my", "gemini", "KEY123", log=lambda m: None)
-        check("translate: finished lines are cached (resume = 0 new calls)", mock_api.STATE["calls"] == calls)
-        translate.translate_srt(src, os.path.join(tmp, "o3.srt"), "en", "gcloud", "KEY123", log=lambda m: None)
-        gc, _ = parse_srt(open(os.path.join(tmp, "o3.srt"), encoding="utf-8").read())
-        check("translate: Google Cloud Translation path works", gc[0].text.startswith("G'") and not numwords.has_digits(gc[0].text))
+        check("gemini: finished lines are cached (resume = 0 new calls)", mock_api.STATE["calls"] == calls)
+
+        # a model that does not know the thinking setting -> retried without it
+        os.remove(translate.CACHE_FILE)
+        mock_api.reset(reject_thinking=True)
+        translate.translate_srt(src, os.path.join(tmp, "o4.srt"), "my", "gemini", "KEY123", "gemini-3.8-flash", log=lambda m: None)
+        reqs = mock_api.STATE["requests"]
+        check("gemini: unsupported thinking setting is skipped automatically",
+              "thinkingConfig" in reqs[0]["generationConfig"] and "thinkingConfig" not in reqs[-1]["generationConfig"])
+
+        # ---- clear reasons: key test with limits, wrong key, no connection
+        mock_api.reset()
+        r = translate.check_provider("gemini", "KEY123", "auto", None, "my")
+        check("test: working key -> ok + sample translation", r["ok"] and r["sample"].startswith("MY:") and "25" not in r["sample"])
+        r = translate.check_provider("gemini", "WRONG", "auto", None, "my")
+        check("test: wrong key -> says the key is rejected", not r["ok"] and "rejected the API key" in r["message"] and r["limit"] is None)
+        mock_api.reset(day_limit=True)
+        r = translate.check_provider("gemini", "KEY123", "auto", None, "my")
+        check("test: DAILY limit hit is reported as such", not r["ok"] and r["limit"] == "day" and "daily free limit" in r["message"])
+        mock_api.reset(n429=99)
+        r = translate.check_provider("gemini", "KEY123", "gemini-3.8-flash", None, "my")
+        check("test: per-minute limit keeps waiting then says so", not r["ok"] and r["limit"] in ("minute", "unknown"))
+        translate.GEMINI_BASE = "http://127.0.0.1:1/v1beta"
+        r = translate.check_provider("gemini", "KEY123", "auto", None, "my")
+        check("test: no connection -> clear message with the VPN hint (not 'busy')", not r["ok"] and "Cannot reach" in r["message"] and "VPN" in r["message"])
+        translate.GEMINI_BASE = base + "/v1beta"
+        mock_api.reset(delay=4)
+        try:
+            translate._http_blocking(base + "/v1beta/models/x:generateContent", {"contents": [{"parts": [{"text": "{}"}]}]},
+                                     {"x-goog-api-key": "KEY123"}, 1)
+            check("timeout is recognised as a timeout", False)
+        except translate.ApiError as e:
+            check("timeout is recognised as a timeout (not 'offline')", e.kind == "timeout")
+        mock_api.reset()
+
+        # ---- cancel in the middle of a slow request
+        mock_api.reset(delay=20)
+        os.path.exists(translate.CACHE_FILE) and os.remove(translate.CACHE_FILE)
+        flag = {"c": False}
+        translate.CANCEL = lambda: flag["c"]
+        threading.Timer(0.6, lambda: flag.update(c=True)).start()
+        t0 = time.time()
+        try:
+            translate.translate_srt(src, os.path.join(tmp, "o5.srt"), "my", "gemini", "KEY123", "gemini-3.8-flash", log=lambda m: None)
+            check("cancel: a slow request is abandoned", False)
+        except KeyboardInterrupt:
+            check("cancel: a slow request is abandoned within %.1f s (was: stuck for minutes)" % (time.time() - t0), time.time() - t0 < 3)
+        translate.CANCEL = lambda: False
+        mock_api.reset()
+
+        # ---- OpenAI-compatible (Groq / OpenRouter ...) and MyMemory: free, no card
+        os.path.exists(translate.CACHE_FILE) and os.remove(translate.CACHE_FILE)
+        ex = {"preset": "custom", "base": base + "/oai/v1"}
+        st_ = translate.translate_srt(src, os.path.join(tmp, "o6.srt"), "en", "openai", "OKEY", "auto", log=lambda m: None, extra=ex)
+        oa, _ = parse_srt(open(os.path.join(tmp, "o6.srt"), encoding="utf-8").read())
+        check("openai-compatible: translates all lines (chatty answers are parsed)", len(oa) == 60 and oa[0].text.startswith("OA:") and not any(numwords.has_digits(c.text) for c in oa))
+        check("openai-compatible: picks a chat model automatically, not 'whisper' (%s)" % st_["model"], st_["model"] == "openai/gpt-oss-120b" or "llama" in st_["model"])
+        r = translate.check_provider("openai", "BADKEY", "auto", ex, "my")
+        check("openai-compatible: wrong key -> rejected message", not r["ok"] and "rejected" in r["message"])
+        r = translate.check_provider("openai", "OKEY", "auto", ex, "my")
+        check("openai-compatible: test shows a sample", r["ok"] and r["sample"].startswith("OA:"))
+        mock_api.reset()
+        st_ = translate.translate_srt(src, os.path.join(tmp, "o7.srt"), "my", "mymemory", "", "auto", log=lambda m: None, extra={"email": "me@example.com"})
+        mm, _ = parse_srt(open(os.path.join(tmp, "o7.srt"), encoding="utf-8").read())
+        q0 = mock_api.STATE["mm_queries"][0]
+        check("mymemory: no key needed, one request per line, email passed, html entities decoded",
+              len(mm) == 60 and mock_api.STATE["mm_calls"] >= 60 and q0["de"] == "me@example.com" and q0["langpair"] == "zh-CN|my" and "'" in mm[0].text and "&#39;" not in mm[0].text)
+        check("mymemory: digits turned into words too", not any(numwords.has_digits(c.text) for c in mm))
+        mock_api.reset(mm_quota=True)
+        r = translate.check_provider("mymemory", "", "auto", None, "my")
+        check("mymemory: daily limit reported", not r["ok"] and r["limit"] == "day")
         try:
             translate.translate_srt(src, os.path.join(tmp, "x.srt"), "en", "gemini", "")
-            check("translate: missing key -> clear error", False)
+            check("missing key -> clear error", False)
         except Exception as e:
-            check("translate: missing key -> clear error", "API key" in str(e))
+            check("missing key -> clear error", "API key" in str(e))
     finally:
-        translate.CACHE_FILE, translate.time = old_cache, old_time
+        translate.GEMINI_BASE, translate.MYMEMORY_URL, translate.CACHE_FILE, translate._sleep = saved
+        translate.CANCEL = lambda: False
         srv.shutdown(); shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_eta_and_learning():
+    from dubbing import jobs
+    clock = [1000.0]
+    real = jobs.time
+    jobs.time = types.SimpleNamespace(time=lambda: clock[0])
+    try:
+        j = jobs.Job("dub", ["Translate", "TTS", "Fit", "Assemble", "Video"], 60.0)
+        check("eta: unknown before anything has run", j.eta() is None)
+        clock[0] = 1010; j.report("Translate", 10, 10); j.report("TTS", 0, 10)
+        clock[0] = 1040; j.report("TTS", 5, 10)
+        e = j.eta()
+        check("eta: from this job's own pace (half of TTS took 30 s -> about 94 s left, got %.0f)" % e, abs(e - 94.3) < 1.5)
+        snap = j.snapshot()
+        check("eta: snapshot gives seconds left and a finish time", snap["eta"] == int(e) and snap["finish_at"] == int(clock[0] + e))
+        j2 = jobs.Job("dub", ["Translate", "TTS", "Fit", "Assemble", "Video"], 60.0, rates={"Fit": 0.1, "Assemble": 0.05, "Video": 2.0})
+        clock[0] = 1000; j2.started = 1000
+        clock[0] = 1010; j2.report("Translate", 10, 10); j2.report("TTS", 0, 10)
+        clock[0] = 1040; j2.report("TTS", 5, 10)
+        check("eta: uses what earlier videos taught about this phone (30 + 129 s, got %.0f)" % j2.eta(), abs(j2.eta() - 159) < 1.5)
+        j3 = jobs.Job("dub", ["TTS", "Video"], 60.0, rates={"TTS": 1.0})
+        j3.durations = {"TTS": 30.0, "Video": 120.0}; j3.stage_key = None
+        r = j3.learn()
+        check("eta: learns seconds-per-video-second (TTS blended 1.0 and 0.5 -> 0.75, Video 2.0)", abs(r["TTS"] - 0.75) < 1e-6 and abs(r["Video"] - 2.0) < 1e-6)
+        j4 = jobs.Job("dub", ["TTS", "Video"], 10.0); j4.durations = {"TTS": 30.0}; j4.stage_key = None
+        check("eta: short test clips do not spoil what was learned", j4.learn() == {})
+    finally:
+        jobs.time = real
 
 
 def test_look():
@@ -175,23 +278,28 @@ def test_server():
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests"))
     import bd_server, mock_api
     tmp = tempfile.mkdtemp()
-    saved = (config.CONFIG_FILE, video.WORK_DIR, bd_server.WORK_DIR, ui._storage_root, translate.CACHE_FILE,
-             translate.time, video.EdgeEngine, stt.make_srt, translate.GEMINI_BASE)
+    from dubbing import history
+    patches = []
+    def patch(obj, name, value):
+        patches.append((obj, name, getattr(obj, name))); setattr(obj, name, value)
     srv = msrv = None
     try:
         root = os.path.join(tmp, "shared"); os.makedirs(os.path.join(root, "Movies"))
         vid = os.path.join(root, "Movies", "clip.mp4")
         ffmpeg(["-f", "lavfi", "-i", "testsrc=size=640x360:rate=10:duration=14", "-f", "lavfi", "-i", "sine=frequency=300:duration=14",
                 "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", vid])
-        config.CONFIG_FILE = os.path.join(tmp, "config.json"); video.WORK_DIR = bd_server.WORK_DIR = os.path.join(tmp, "work")
-        ui._storage_root = lambda: root
-        translate.CACHE_FILE = os.path.join(tmp, "cache.json")
-        translate.time = types.SimpleNamespace(sleep=lambda s_: None, time=saved[5].time)
-        msrv, base = mock_api.serve(); translate.GEMINI_BASE = base + "/v1beta"
+        patch(config, "CONFIG_FILE", os.path.join(tmp, "config.json")); patch(config, "HISTORY_FILE", os.path.join(tmp, "history.json"))
+        patch(config, "WORK_DIR", os.path.join(tmp, "work")); patch(video, "WORK_DIR", os.path.join(tmp, "work"))
+        patch(bd_server, "WORK_DIR", os.path.join(tmp, "work")); os.makedirs(os.path.join(tmp, "work"))
+        patch(ui, "_storage_root", lambda: root)
+        patch(translate, "CACHE_FILE", os.path.join(tmp, "cache.json")); patch(translate, "_sleep", lambda s_: None)
+        mock_api.reset()
+        msrv, base = mock_api.serve()
+        patch(translate, "GEMINI_BASE", base + "/v1beta"); patch(translate, "MYMEMORY_URL", base + "/mm")
 
         class Fake(FakeEngine):
             def available(self): return True, ""
-        video.EdgeEngine = Fake
+        patch(video, "EdgeEngine", Fake)
         def fake_whisper(src, lang="auto", out=None, model_key="small"):
             out = out or os.path.splitext(src)[0] + ".srt"
             open(out, "w", encoding="utf-8").write(
@@ -199,7 +307,7 @@ def test_server():
                 "2\n00:00:04,000 --> 00:00:06,000\n这是一句很长很长很长很长的话,需要放慢画面才能说完。\n\n"
                 "3\n00:00:08,000 --> 00:00:10,000\n再见。\n")
             return out
-        stt.make_srt = fake_whisper
+        patch(stt, "make_srt", fake_whisper)
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), bd_server.Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -228,6 +336,23 @@ def test_server():
         st = call("/api/settings", {"provider": "gemini", "api_keys": {"gemini": "KEY123"}})[1]
         check("server: key saved and shown masked only", st["hasKey"]["gemini"] and st["keys"]["gemini"].endswith("Y123") and "KEY12" not in json.dumps(st))
         check("server: config file is private (0600)", oct(os.stat(config.CONFIG_FILE).st_mode & 0o777) == "0o600")
+        t = call("/api/test", {})[1]
+        check("server: 'Save & test' - the key is tested with a real request and a sample is shown",
+              t["ok"] and t["provider"] == "gemini" and t["sample"].startswith("MY:") and "gemini-3.8-flash" in t["model"])
+        mock_api.reset(day_limit=True); t = call("/api/test", {})[1]
+        check("server: test says when the DAILY limit is hit (key is fine)", not t["ok"] and t["limit"] == "day")
+        mock_api.reset()
+        call("/api/settings", {"provider": "gemini", "api_keys": {"gemini": "WRONG"}}); t = call("/api/test", {})[1]
+        check("server: test says when the key is wrong", not t["ok"] and "rejected the API key" in t["message"])
+        call("/api/settings", {"provider": "gemini", "api_keys": {"gemini": "KEY123"}})
+        st3 = call("/api/settings", {"provider": "openai", "api_keys": {"openai": "OKEY"},
+                                     "openai": {"preset": "custom", "base": base + "/oai/v1", "model": ""}})[1]
+        t = call("/api/test", {})[1]
+        check("server: free OpenAI-compatible translator (Groq etc.) saved + tested", st3["hasKey"]["openai"] and t["ok"] and t["sample"].startswith("OA:"))
+        st3 = call("/api/settings", {"provider": "mymemory", "mymemory_email": "me@example.com"})[1]
+        t = call("/api/test", {})[1]
+        check("server: MyMemory needs no key and works", st3["hasKey"]["mymemory"] and t["ok"] and t["sample"].startswith("MM:"))
+        call("/api/settings", {"provider": "gemini"})
         rec = call("/api/recent?kind=video")[1]
         check("server: 10-most-recent list shows the video", rec and rec[0]["name"] == "clip.mp4")
         br = call("/api/browse?kind=video&path=" + urllib.parse.quote(root))[1]
@@ -241,7 +366,7 @@ def test_server():
 
         # a full job, exactly as the Start button sends it
         look = dict(st["look"]); look["caption"] = dict(look["caption"], size=0.06)
-        mock_api.STATE.update(n429=0, drop_once=False, short_once=False)
+        mock_api.reset()
         j = call("/api/start", {"video": vid, "lang": "en", "voice": 1, "mirror": True, "look": look, "reuse_srt": True})[1]
         check("server: job started", j["state"] == "running")
         busy = call("/api/start", {"video": vid, "lang": "en"})
@@ -262,18 +387,66 @@ def test_server():
               not any(c.isdigit() for c in tr[0].text))
         check("server: nothing about mirrored clips in the log", "mirror" not in " ".join(j["log"]).lower() and "flip" not in " ".join(j["log"]).lower())
         check("server: result tells where the video is", j["result"]["output"] == out)
+        check("server: snapshot has the estimate fields", "eta" in j and "finish_at" in j and j["cancelling"] is False)
+        h = call("/api/history")[1]
+        check("server: the finished project is in the history", h and h[0]["state"] == "done" and h[0]["output"] == out and h[0]["name"] == "clip.mp4" and h[0]["seconds"] > 0)
 
-        # cancel
+        # cancel while the translator is stuck on a slow answer (this is what froze the app before)
         os.remove(out)
+        os.remove(translate.CACHE_FILE)
+        mock_api.reset(delay=25)
         j = call("/api/start", {"video": vid, "lang": "en", "voice": 0, "look": look})[1]
-        time.sleep(0.2); call("/api/cancel", {})
+        time.sleep(1.2); call("/api/cancel", {})
         t1 = time.time()
         while time.time() - t1 < 30:
             j = call("/api/job")[1]
             if j["state"] != "running":
                 break
             time.sleep(0.2)
-        check("server: Cancel stops the job (%s in %.1f s)" % (j["state"], time.time() - t1), j["state"] in ("cancelled", "done"))
+        check("server: Cancel ends a job stuck on a slow translator (%s in %.1f s)" % (j["state"], time.time() - t1),
+              j["state"] == "cancelled" and time.time() - t1 < 4)
+        mock_api.reset()
+        j = call("/api/start", {"video": vid, "lang": "en", "voice": 0, "look": look})
+        check("server: a new project can be started right after a cancel", j[0] == 200 and j[1]["state"] == "running")
+        call("/api/cancel", {})
+        while call("/api/job")[1]["state"] == "running":
+            time.sleep(0.2)
+        h = call("/api/history")[1]
+        check("server: cancelled projects show in the history as cancelled", any(e["state"] == "cancelled" for e in h))
+        check("server: history entries can be removed", len(call("/api/history/remove", {"id": h[0]["id"]})[1]) == len(h) - 1)
+
+        # 7-day auto-delete of history + leftover work folders (finished videos are never touched)
+        now = time.time()
+        history.add({"id": "old1", "name": "old.mp4", "started": now - 8 * 86400, "state": "done"})
+        history.add({"id": "new1", "name": "new.mp4", "started": now - 6 * 86400, "state": "done"})
+        wd = os.path.join(tmp, "work"); os.makedirs(os.path.join(wd, "oldproj")); os.makedirs(os.path.join(wd, "newproj"))
+        os.utime(os.path.join(wd, "oldproj"), (now - 9 * 86400,) * 2)
+        names = [e["id"] for e in history.all_items()]
+        check("history: entries older than 7 days vanish, newer stay", "old1" not in names and "new1" in names)
+        check("history: old leftover work folders deleted, recent kept, the video untouched",
+              not os.path.exists(os.path.join(wd, "oldproj")) and os.path.exists(os.path.join(wd, "newproj")) and os.path.exists(vid))
+
+        # update from GitHub (git pull) + auto-quit when unused
+        def git(*a, cwd=None):
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"] + list(a), cwd=cwd,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        origin, w1, app_dir = [os.path.join(tmp, n) for n in ("origin.git", "w1", "appcopy")]
+        git("init", "--bare", origin); git("clone", origin, w1)
+        open(os.path.join(w1, "v.txt"), "w").write("1"); git("add", ".", cwd=w1); git("commit", "-m", "1", cwd=w1); git("push", "origin", "HEAD:main", cwd=w1)
+        git("clone", origin, app_dir)
+        open(os.path.join(w1, "v.txt"), "w").write("2"); git("commit", "-am", "2", cwd=w1); git("push", "origin", "HEAD:main", cwd=w1)
+        r1 = bd_server.do_update(app_dir)
+        check("update: 'Check for updates' pulls the new version (git pull)", r1["changed"] and open(os.path.join(app_dir, "v.txt")).read() == "2")
+        check("update: nothing to do when already newest", not bd_server.do_update(app_dir)["changed"])
+        try:
+            bd_server.do_update(tmp); check("update: a copy without git explains what to do", False)
+        except Exception as e:
+            check("update: a copy without git explains what to do", "git" in str(e))
+        check("idle: the server quits only when nobody uses it", bd_server.should_quit(1000, 800, False, 180) and not bd_server.should_quit(1000, 900, False, 180)
+              and not bd_server.should_quit(1000, 0, True, 180) and not bd_server.should_quit(1000, 0, False, 0))
+        patch(bd_server, "IDLE", 180); bd_server.STATE["last_seen"] = time.time(); bd_server.leave()
+        left = 180 - (time.time() - bd_server.STATE["last_seen"])
+        check("idle: closing the app makes the server quit in about 45 s (%.0f s)" % left, 40 < left < 50)
 
         # the screen's own JavaScript against this same server (needs Node: skipped on the phone)
         js = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "gui_test.js")
@@ -289,8 +462,8 @@ def test_server():
         for x in (srv, msrv):
             if x:
                 x.shutdown()
-        (config.CONFIG_FILE, video.WORK_DIR, bd_server.WORK_DIR, ui._storage_root, translate.CACHE_FILE,
-         translate.time, video.EdgeEngine, stt.make_srt, translate.GEMINI_BASE) = saved
+        for obj, name, old in reversed(patches):
+            setattr(obj, name, old)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -550,6 +723,7 @@ def main():
         shutil.rmtree(tmp, ignore_errors=True)
     test_numbers_and_translate()
     test_look()
+    test_eta_and_learning()
     if not QUICK:                      # the long ones: video rendering, the GUI server, the terminal flow
         test_server()
         test_video()

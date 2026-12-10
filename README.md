@@ -5,7 +5,7 @@
 Dub any video into **Burmese or English** on your Android phone. Pick a video, press **Start dubbing**:
 
 1. **Whisper** listens to the video and writes the subtitles (SRT).
-2. The SRT is **translated automatically** (Gemini API by default, Google Cloud Translation as an option) in a native
+2. The SRT is **translated automatically** (free translators, Gemini recommended) in a native
    spoken style, without skipping a word, with every number written as words.
 3. A natural voice (Male / Female) says every line at **1.25x**.
 4. The picture is edited around the voice: **silent parts** are sped up (up to 5 s: 1.3x, over 5 s: 1.5x), a sentence
@@ -37,17 +37,29 @@ Android app** (below), which starts the tool and shows the screen for you.
 
 **In the terminal:** `cd ~/burmese-dub && python dub.py` (menu: SRT, translate, dub, settings).
 
-## Translator key (one time)
+## Translator (one time, all free, no card)
 
-Open **Settings** (gear icon) and paste a key. It is stored only on your phone.
+Open **Settings** (gear icon), pick a translator, paste a key if it needs one. **Save & test** checks it with a real
+request, shows a sample translation, and tells you if a limit is hit (per minute / per day) or the key is wrong.
 
 | Translator | Why | Key |
 |---|---|---|
-| **Gemini API** (recommended) | An AI model: follows the style rules (native Burmese/English, nothing skipped, numbers as words) | free at <https://aistudio.google.com/apikey> |
-| Google Cloud Translation | Plain machine translation, free for the first 500,000 characters a month; numbers are turned into words afterwards | Google Cloud project with the Cloud Translation API enabled |
+| **Gemini** (recommended) | An AI model: follows the style rules (native Burmese/English, nothing skipped, numbers as words) | free at <https://aistudio.google.com/apikey> |
+| **Groq / OpenRouter / Cerebras** | Other free AI services (OpenAI-compatible); choose one in Settings | free account on the service's site |
+| **MyMemory** | No key and no account; lowest quality; about 5,000 characters a day (50,000 with an email) | none |
 
-The subtitle text is sent to Google. Free tiers have rate limits: when one is reached the tool waits, and finished
-lines are cached, so a stopped job continues where it stopped.
+Keys are stored only on your phone. The subtitle text is sent to the translator you choose. Free tiers have limits:
+when one is hit the tool waits or stops with a clear message, and finished lines are cached, so a stopped job
+continues where it stopped.
+
+## History, estimate, updates
+
+* The home screen lists your projects under **Start dubbing** (tap one: *Dub again* or *Remove*). Entries and leftover
+  work folders are deleted after **7 days**. Finished videos and SRT files are never deleted.
+* While a video is made you see a **finish-time estimate** that gets more exact after a few videos.
+* **Cancel** stops everything at once and returns to the start screen.
+* **Settings > Check for updates** pulls the newest version from GitHub (`git pull`) and restarts the tool.
+* The tool inside Termux **stops by itself** about 45 seconds after you close the app (never while a video is being made).
 
 ## The Android app
 

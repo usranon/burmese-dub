@@ -7,7 +7,7 @@ import subprocess
 from . import ui
 from .config import (HOME, MEDIA_EXTS, VIDEO_EXTS, MODEL_DIR, MODEL_URL, MODELS, TMP_DIR, ensure_dirs,
                      load_settings, save_settings)
-from .media import ToolError, extract_audio_16k, probe_duration
+from .media import ToolError, extract_audio_16k, probe_duration, track, untrack
 from .srt_tools import Cue, fmt_ts, load_srt, write_srt
 
 GEMINI_PROMPT = (
@@ -84,8 +84,8 @@ def transcribe(src, lang, model_key, threads, prompt=None):
         if prompt:
             cmd += ["--prompt", prompt]
         print("Running Whisper (%s model, %d threads). This can take a while on a phone." % (model_key, threads))
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, universal_newlines=True, errors="replace", bufsize=1)
+        proc = track(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      stdin=subprocess.DEVNULL, universal_newlines=True, errors="replace", bufsize=1))
         tail = []
         detected = None
         try:
@@ -103,6 +103,8 @@ def transcribe(src, lang, model_key, threads, prompt=None):
         except KeyboardInterrupt:
             proc.terminate()
             raise
+        finally:
+            untrack(proc)
         if proc.returncode != 0 or not os.path.isfile(prefix + ".srt"):
             raise ToolError("Whisper failed (exit %s). Last output:\n%s" % (proc.returncode, "\n".join(tail[-8:])))
         ui.bar("Whisper", 100, 100)

@@ -44,3 +44,19 @@ pre{background:#111;color:#d8e1ea;border-radius:12px;padding:10px;font-size:12px
 .item{display:block;width:100%;text-align:left;border:none;border-bottom:1px solid var(--line);border-radius:0;padding:10px 4px;background:none;min-height:56px}
 .item small{display:block;color:var(--mut);font-size:12px}
 .item.dir{font-weight:600}
+
+select{width:100%;font:inherit;padding:11px;border:1px solid var(--line);border-radius:12px;background:#fff}
+hr{border:none;border-top:1px solid var(--line);margin:16px 0}
+.eta{font-weight:600;margin:4px 0 8px}
+.testbox{margin-top:12px;padding:12px;border-radius:12px;font-size:14px;white-space:pre-wrap;word-break:break-word}
+.testbox.ok{background:#f1f8f3;border:1px solid #9bd0ab}
+.testbox.warn{background:#fff4dc;border:1px solid #e3b341}
+.testbox.bad{background:#fdf1f0;border:1px solid #e8a29a}
+.hist{border-bottom:1px solid var(--line)}
+.hist:last-child{border-bottom:none}
+.hist .head{display:block;width:100%;text-align:left;border:none;border-radius:0;background:none;padding:10px 2px;min-height:52px}
+.hist .head small{display:block;color:var(--mut);font-size:12px}
+.hist .more{padding:0 2px 10px;font-size:13px;color:#333;word-break:break-all;white-space:pre-wrap}
+.hist .more .btns{margin-top:8px}
+.ico{display:inline-block;width:20px;font-weight:700}
+.ico.done{color:#1b7f3b}.ico.error{color:#c0392b}.ico.cancelled{color:#8a6d00}

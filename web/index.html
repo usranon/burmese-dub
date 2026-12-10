@@ -66,16 +66,22 @@
 
   <button id="btnStart" class="big primary" disabled>Start dubbing</button>
   <p class="muted center">Needs internet for the translator and the voices.</p>
+
+  <section class="card" id="histCard">
+    <h2>History <span class="muted">&middot; kept for 7 days</span></h2>
+    <div id="histList" class="muted">Nothing yet.</div>
+  </section>
 </main>
 
 <section id="progress" class="card hidden">
   <h2 id="pTitle">Working ...</h2>
   <div class="bar"><div id="pBar"></div></div>
   <div class="muted" id="pText"></div>
+  <div class="eta" id="pEta"></div>
   <pre id="pLog"></pre>
   <button id="btnCancel" class="ghost">Cancel</button>
   <div id="pResult" class="result hidden"></div>
-  <button id="btnAgain" class="big hidden">Dub another video</button>
+  <button id="btnAgain" class="big hidden">Back to start</button>
 </section>
 
 <div id="sheet" class="sheet hidden">
@@ -89,17 +95,40 @@
 <div id="settings" class="sheet hidden">
   <div class="sheetBody">
     <div class="sheetHead"><b>Settings</b><button id="setClose" class="icon">&times;</button></div>
-    <label class="lbl">Translator</label>
+    <label class="lbl">Translator <span class="muted">(all free, no card needed)</span></label>
     <div class="seg" id="segProv">
-      <button data-v="gemini" class="on">Gemini (recommended)</button><button data-v="gcloud">Google Cloud Translation</button>
+      <button data-v="gemini" class="on">Gemini</button><button data-v="openai">Groq &amp; others</button><button data-v="mymemory">MyMemory</button>
     </div>
     <p class="muted" id="provHelp"></p>
-    <label class="lbl">API key <span id="keyState" class="muted"></span></label>
-    <input type="password" id="inpKey" placeholder="Paste your key here" autocomplete="off">
-    <label class="lbl">Gemini model <span class="muted">(leave on auto)</span></label>
-    <input type="text" id="inpModel" placeholder="auto">
-    <div class="btns"><button id="btnSaveSet" class="primary">Save</button></div>
-    <p class="muted">Your key is stored only on this phone. The subtitle text is sent to Google for translation.</p>
+
+    <div id="fGemini">
+      <label class="lbl">Gemini API key <span id="keyState" class="muted"></span></label>
+      <input type="password" id="inpKey" placeholder="Paste your key here" autocomplete="off">
+      <label class="lbl">Gemini model <span class="muted">(empty = automatic)</span></label>
+      <input type="text" id="inpModel" placeholder="auto">
+    </div>
+    <div id="fOpenAI" class="hidden">
+      <label class="lbl">Service</label>
+      <select id="selPreset"></select>
+      <div id="rowBase" class="hidden"><label class="lbl">Service address</label><input type="text" id="inpBase" placeholder="https://.../v1"></div>
+      <label class="lbl">API key <span id="keyState2" class="muted"></span></label>
+      <input type="password" id="inpKey2" placeholder="Paste your key here" autocomplete="off">
+      <label class="lbl">Model <span class="muted">(empty = automatic)</span></label>
+      <input type="text" id="inpModel2" placeholder="auto">
+    </div>
+    <div id="fMM" class="hidden">
+      <label class="lbl">Email <span class="muted">(optional - raises the daily limit to 50,000 characters)</span></label>
+      <input type="text" id="inpEmail" placeholder="you@example.com">
+    </div>
+
+    <div class="btns"><button id="btnSaveSet" class="primary">Save &amp; test</button></div>
+    <div id="testBox" class="testbox hidden"></div>
+
+    <hr>
+    <div class="muted">Version <span id="verLbl"></span></div>
+    <div class="btns"><button id="btnUpdate">Check for updates</button></div>
+    <div class="muted" id="updMsg"></div>
+    <p class="muted">Keys are stored only on this phone. The subtitle text is sent to the translator you choose.</p>
   </div>
 </div>
 
